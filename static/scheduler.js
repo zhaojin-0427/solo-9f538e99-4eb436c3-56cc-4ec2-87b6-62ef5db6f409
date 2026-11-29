@@ -49,8 +49,11 @@
   Scheduler.ZONES = ZONES;
   Scheduler.PROMPT_TYPES = PROMPT_TYPES;
 
-  Scheduler.prototype._emit = function (type, detail) {
-    const event = { t: this._now(), type, detail: detail || {} };
+  Scheduler.prototype._emit = function (type, detail, at) {
+    // 事件时间默认取当前时刻；回放/追赶时传入实际播出时刻，
+    // 日志因此记录的是"声音真正响起/结束"的时间，而不是页面恢复的时间。
+    const when = typeof at === "number" ? at : this._now();
+    const event = { t: when, type, detail: detail || {} };
     this.events.push(event);
     if (typeof this.onEvent === "function") {
       this.onEvent(event);
@@ -96,6 +99,9 @@
   Scheduler.prototype.requestSolo = function (zone, type) {
     assertZone(zone);
     assertType(type);
+    // 先按实际播出进度结算：页面卡顿期间已到点的提示视为已播完，
+    // 页面恢复后的第一次操作/心跳与定时器在场时结果一致。
+    this.tick();
     const now = this._now();
 
     if (this._zoneBusy(zone)) {
@@ -109,13 +115,22 @@
 
     if (this._pendingJoint !== null) {
       const joint = this._prompts.get(this._pendingJoint);
+      // 已按实际播出时刻开场的合播（startAt <= now）可能因心跳停摆，
+      // 状态还未翻转：它已经响起，不再接受新的单区插播，须播完。
+      if (joint.state === "active" || this._now() >= joint.startAt - 1e-9) {
+        const reason = "合播已经响起（还剩 " +
+          Math.max(0, joint.endAt - now).toFixed(2) +
+          "s），须播完，不能插单区提示";
+        this._emit("rejected", { zone, type, reason });
+        return { ok: false, reason };
+      }
       if (endAt > joint.startAt + 1e-9) {
         const reason =
           "接不下：该提示 " +
-          endAt.toFixed(2) +
-          "s 才播完，晚于待播合播开场 " +
-          joint.startAt.toFixed(2) +
-          "s";
+          duration.toFixed(2) +
+          "s 后才播完，晚于待播合播开场（还有 " +
+          (joint.startAt - now).toFixed(2) +
+          "s）";
         this._emit("rejected", { zone, type, reason });
         return { ok: false, reason };
       }
@@ -136,6 +151,7 @@
    */
   Scheduler.prototype.requestJoint = function (type) {
     assertType(type);
+    this.tick(); // 先按实际播出进度结算，避免拿过期状态判忙
     const now = this._now();
 
     if (this._pendingJoint !== null) {
@@ -155,7 +171,18 @@
       for (const zone of ZONES) {
         this._activeByZone[zone] = prompt.id;
       }
-      this._emit("jointStarted", { id: prompt.id, type, startAt: now, endAt: prompt.endAt });
+      this._emit(
+        "jointStarted",
+        {
+          id: prompt.id,
+          type,
+          startAt: now,
+          endAt: prompt.endAt,
+          actualStartAt: now,
+          actualEndAt: prompt.endAt,
+        },
+        now
+      );
       return { ok: true, id: prompt.id, state: "active", startAt: now, endAt: prompt.endAt };
     }
 
@@ -169,6 +196,8 @@
 
   /** 撤销待播合播。已响起（active/done）的不可撤。 */
   Scheduler.prototype.cancelJoint = function (id) {
+    // 先结算：已到开场时刻的合播即便心跳停摆也应视为已响起
+    this.tick();
     const prompt = id ? this._prompts.get(id) : this._prompts.get(this._pendingJoint);
     if (!prompt) {
       return { ok: false, reason: "没有这条合播" };
@@ -197,7 +226,9 @@
     const now = this._now();
     const happened = [];
 
-    // 1. 结束到点的在播提示
+    // 1. 结束到点的在播提示。
+    //    按"实际播出时刻"结算：即使这次 tick 来得比 endAt 晚很多
+    //    （后台标签页心跳被节流、页面回调停顿），结束时刻仍记 endAt。
     for (const zone of ZONES) {
       const id = this._activeByZone[zone];
       if (!id) continue;
@@ -206,36 +237,74 @@
         // 合播在两个区各挂一次，只处理一轮
         if (prompt.state === "active") {
           prompt.state = "done";
-          this._emit("promptEnded", {
-            id: prompt.id,
-            zones: prompt.zones.slice(),
-            type: prompt.type,
-          });
+          prompt.actualEndAt = prompt.endAt;
+          this._emit(
+            "promptEnded",
+            {
+              id: prompt.id,
+              zones: prompt.zones.slice(),
+              type: prompt.type,
+              actualEndAt: prompt.endAt,
+            },
+            prompt.endAt
+          );
           happened.push({ kind: "ended", prompt });
         }
         this._activeByZone[zone] = null;
       }
     }
 
-    // 2. 待播合播：两区一腾空就同时从头播
+    // 2. 待播合播：两区一腾空就同时从头播。
+    //    开场时刻在排队时已按两区最晚的实际腾空时刻算好（startAt），
+    //    因此即使页面回调停顿、这次 tick 晚到，合播仍按原定时刻起播，
+    //    不因心跳延迟而整体推迟。两区节目照各自进度继续，闪避区间也从
+    //    原定的 startAt/endAt 重建。
     if (this._pendingJoint !== null) {
       const joint = this._prompts.get(this._pendingJoint);
-      if (!this._zoneBusy("hall") && !this._zoneBusy("corridor")) {
-        const startAt = now;
+      const bothFree = !this._zoneBusy("hall") && !this._zoneBusy("corridor");
+      // 还没到原定开场时刻（例如另一区刚腾空但开场时刻更晚）：继续等
+      if (bothFree && now >= joint.startAt - 1e-9) {
         joint.state = "active";
-        joint.startAt = startAt;
-        joint.endAt = startAt + joint.duration;
+        joint.endAt = joint.startAt + joint.duration;
+        joint.actualStartAt = joint.startAt;
+        joint.actualEndAt = joint.endAt;
         this._pendingJoint = null;
         for (const zone of ZONES) {
           this._activeByZone[zone] = joint.id;
         }
-        this._emit("jointStarted", {
-          id: joint.id,
-          type: joint.type,
-          startAt,
-          endAt: joint.endAt,
-        });
+        this._emit(
+          "jointStarted",
+          {
+            id: joint.id,
+            type: joint.type,
+            startAt: joint.startAt,
+            endAt: joint.endAt,
+            actualStartAt: joint.startAt,
+            actualEndAt: joint.endAt,
+          },
+          joint.startAt
+        );
         happened.push({ kind: "jointStarted", prompt: joint });
+
+        // 页面恢复得比整条合播还晚：实际播出区间已成过去，不补播，
+        // 但开场与结束仍按实际播出时刻各记一次，随即结算为已播完。
+        if (now >= joint.endAt - 1e-9) {
+          joint.state = "done";
+          for (const zone of ZONES) {
+            this._activeByZone[zone] = null;
+          }
+          this._emit(
+            "promptEnded",
+            {
+              id: joint.id,
+              zones: joint.zones.slice(),
+              type: joint.type,
+              actualEndAt: joint.endAt,
+            },
+            joint.endAt
+          );
+          happened.push({ kind: "ended", prompt: joint });
+        }
       }
     }
     return happened;

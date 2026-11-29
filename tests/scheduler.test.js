@@ -124,15 +124,12 @@ test("已响起的合播不可撤，必须播完", (sch, advance) => {
   assert.equal(sch.snapshot().zones.hall.busy, false);
 });
 
-test("到开场时刻的待播合播即便心跳未翻转也不可撤（已响起须播完）", (sch, advance, now) => {
+test("到开场时刻的待播合播即便心跳未翻转也不可撤（按实际播出进度，已响起须播完）", (sch, advance, now) => {
   sch.requestSolo("hall", "short"); // 100-101.2
   const j = sch.requestJoint("short"); // 开场 101.2
-  // 只推进虚拟时钟、不调用 tick，模拟 setInterval 在后台被节流的延迟窗口
-  // （通过新 Scheduler 共享同一时钟变量做不到，改用 advance 后立刻验证前一时刻）
-  // 这里改为：到达前一刻可撤；到点且未 tick 时，用 now 时钟驱动的新调度器复刻
   assert.equal(sch.cancelJoint(j.id).ok, true); // 100.0 时刻未到点，可撤
 
-  // 复刻"到点未 tick"场景
+  // 复刻"到点未 tick"场景：第一次操作直接按实际播出进度结算
   let t2 = 200;
   const sch2 = new Scheduler(() => t2);
   sch2.requestSolo("hall", "short"); // 200-201.2
@@ -140,8 +137,9 @@ test("到开场时刻的待播合播即便心跳未翻转也不可撤（已响�
   t2 = 201.2; // 时钟到开场点，故意不 tick
   const c = sch2.cancelJoint(j2.id);
   assert.equal(c.ok, false);
-  assert.match(c.reason, /已经响起/);
-  sch2.tick(); // 下一 tick 正常开播
+  assert.match(c.reason, /不能撤/);
+  // 首次操作即按实播进度判定：合播已主动开场，而不是撤成功
+  assert.equal(sch2.getPrompt(j2.id).state, "active");
   assert.equal(sch2.snapshot().zones.hall.prompt.id, j2.id);
 });
 
@@ -192,6 +190,84 @@ test("边界：提示结束时刻恰好等于合播开场，可接单且准时�
   const snap = sch.snapshot();
   assert.equal(snap.zones.hall.prompt.id, j.id);
   assert.equal(snap.zones.corridor.prompt.id, j.id);
+});
+
+/* ---------- 页面回调节流 / 恢复：按实际播出进度结算 ---------- */
+
+test("停顿恢复：合播仍实际在播时，第一次操作即拒绝单区插播与撤销", (sch) => {
+  // 大厅长提示 100-103.5，合播排队到 103.5-104.7
+  sch.requestSolo("hall", "long");
+  const j = sch.requestJoint("short");
+  assert.equal(j.state, "scheduled");
+
+  // 页面回调停摆到 103.7：合播已按原时刻开场、仍在播（至 104.7）
+  let t = 100;
+  const sch2 = new Scheduler(() => t);
+  sch2.requestSolo("hall", "long");
+  const j2 = sch2.requestJoint("short");
+  t = 103.7;
+  // 直接做第一次操作（心跳此前完全没跑）
+  const solo = sch2.requestSolo("corridor", "short");
+  assert.equal(solo.ok, false, "合播仍在播，单区插播应报忙");
+  const cancel = sch2.cancelJoint(j2.id);
+  assert.equal(cancel.ok, false, "合播仍在播，撤销应被拒绝");
+
+  // 状态已按实际播出时刻结算：合播 active、结束时刻仍是 104.7
+  const p = sch2.getPrompt(j2.id);
+  assert.equal(p.state, "active");
+  assert.ok(Math.abs(p.endAt - 104.7) < 1e-9);
+  assert.ok(Math.abs(p.actualStartAt - 103.5) < 1e-9);
+});
+
+test("停顿恢复：合播已实际播完时，恢复即可接新单，旧合播不再占位/压低", (sch) => {
+  let t = 100;
+  const sch2 = new Scheduler(() => t);
+  sch2.requestSolo("hall", "long"); // 100-103.5
+  const j = sch2.requestJoint("short"); // 103.5-104.7
+  // 心跳停摆到 105.0：合播整段已过去
+  t = 105.0;
+  const solo = sch2.requestSolo("corridor", "short"); // 第一次操作
+  assert.equal(solo.ok, true, "合播已播完，应能接新单");
+  assert.equal(sch2.snapshot().pendingJoint, null);
+  assert.equal(sch2.snapshot().zones.hall.busy, false);
+  assert.equal(sch2.getPrompt(j.id).state, "done");
+  // 旧合播的区间不再覆盖任何一区
+  assert.equal(sch2.intervalsForZone("hall").length, 0);
+  assert.equal(sch2.intervalsForZone("corridor").length, 1);
+});
+
+test("停顿期间合播准时开场：开场与结束按实际播出时刻各记一次", (sch) => {
+  let t = 100;
+  const sch2 = new Scheduler(() => t);
+  sch2.requestSolo("hall", "long"); // 100-103.5
+  const j = sch2.requestJoint("short"); // 103.5-104.7
+  t = 105.0;
+  sch2.tick(); // 恢复：一次心跳结算全部
+  const starts = sch2.events.filter((e) => e.type === "jointStarted");
+  const ends = sch2.events.filter((e) => e.type === "promptEnded" && e.detail.id === j.id);
+  assert.equal(starts.length, 1, "合播开场只记一次");
+  assert.equal(ends.length, 1, "合播结束只记一次");
+  assert.equal(starts[0].t, 103.5, "开场日志时间 = 实际开场时刻");
+  assert.equal(ends[0].t, 104.7, "结束日志时间 = 实际结束时刻");
+  assert.equal(sch2.getPrompt(j.id).state, "done");
+});
+
+test("停顿期间两区节目按各自进度继续：单区间隔恢复后不挤占合播", (sch) => {
+  let t = 100;
+  const sch2 = new Scheduler(() => t);
+  const hallSolo = sch2.requestSolo("hall", "long"); // 100-103.5
+  const j = sch2.requestJoint("short"); // 103.5-104.7
+  // 走廊在 101 插短提示，101-102.2；页面停摆直到 104.0
+  t = 101;
+  assert.equal(sch2.requestSolo("corridor", "short").ok, true);
+  t = 104.0;
+  sch2.tick();
+  const snap = sch2.snapshot();
+  // 单区提示结束后合播已在 103.5 开场，104.0 仍在播
+  assert.equal(snap.zones.hall.prompt.id, j.id);
+  assert.equal(snap.zones.corridor.prompt.id, j.id);
+  assert.ok(snap.zones.hall.prompt.remaining > 0.6);
+  assert.equal(sch2.getPrompt(hallSolo.id).state, "done");
 });
 
 test("非法入参抛错", () => {

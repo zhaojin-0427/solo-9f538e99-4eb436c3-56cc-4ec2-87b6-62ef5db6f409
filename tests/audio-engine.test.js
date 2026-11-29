@@ -179,4 +179,101 @@ test("两区节目互不串音：hall 振荡器只到左 bus，corridor 只到�
   }
 });
 
+/* ---------- 页面回调节流 / 恢复 ---------- */
+
+test("有 AudioBuffer 能力时：整段旋律交给音频线程 loop 循环，回调停顿也断不了声", () => {
+  const { MockBufferAudioContext, MockBufferSource } = require("./mock-audio.js");
+  const ctx = new MockBufferAudioContext(8000);
+  const engine = new AudioEngine(ctx);
+  const timer = global.setInterval;
+  global.setInterval = () => {
+    throw new Error("缓冲区循环不应依赖 setInterval");
+  };
+  try {
+    engine.startProgram("hall");
+  } finally {
+    global.setInterval = timer;
+  }
+  const src = [...ctx.active].find((n) => n instanceof MockBufferSource);
+  assert.ok(src, "应创建循环缓冲区源");
+  assert.equal(src.loop, true);
+  assert.ok(src.buffer.length > 0);
+  assert.equal(src.connections[0].dest, engine.programBuses.hall);
+  // 缓冲区整段即一个循环，长度等于旋律总时长
+  const expected = (0.45 * 8 * 8000) | 0;
+  assert.equal(src.buffer.length, expected);
+  assert.equal(engine.program.hall.timer, null, "无 JS 定时器");
+
+  // 音频时钟大幅推进（回调停摆）后进度仍按各自时钟连续推进
+  ctx.currentTime = 1000;
+  const p = engine.programProgress("hall");
+  assert.ok(p >= 0 && p < 1);
+});
+
+test("lookahead 兜底：时钟跳到未来时跳过已过去音符，不一次性补排", () => {
+  const origSetInterval = global.setInterval;
+  let tickFn = null;
+  global.setInterval = (fn) => {
+    tickFn = fn;
+    return 1;
+  };
+  try {
+    const ctx2 = new MockAudioContext();
+    const engine2 = new AudioEngine(ctx2);
+    engine2.startProgram("hall");
+    const before = [...ctx2.active].filter((n) => n instanceof MockOscillator).length;
+    // 页面停顿 60s 后恢复
+    ctx2.currentTime = 60;
+    tickFn();
+    const played = [...ctx2.active]
+      .filter((n) => n instanceof MockOscillator)
+      .slice(before);
+    // 只补排前方一个窗口内的音符，绝不补 60s 的历史
+    assert.ok(played.length < 100, "不应补排整段历史");
+    for (const osc of played) {
+      assert.ok(osc.startTime >= 60 - 1e-6, "起播时刻不能在过去");
+    }
+    clearInterval(engine2.program.hall.timer);
+  } finally {
+    global.setInterval = origSetInterval;
+  }
+});
+
+test("schedulePrompt 带 notBefore：已过去的音符不排，正播音符从当前时刻接上", (ctx, engine) => {
+  const prompt = { id: "pLate", zones: ["hall"], type: "short", duration: 1.2 };
+  // 开场 0s，但恢复时音频时钟已到 0.6s（第一个音 0-0.45 已过去，第二个 0.55-1.2 还在）
+  ctx.currentTime = 0.6;
+  const entry = engine.schedulePrompt(prompt, 0, ctx.currentTime);
+  const oscs = entry.nodes.filter((n) => n instanceof MockOscillator);
+  assert.equal(oscs.length, 1, "只排未过去的音符");
+  assert.ok(oscs[0].startTime >= 0.6 - 1e-6);
+  assert.ok(Math.abs(oscs[0].startTime - 0.6) < 1e-9, "在播音符从当前时刻接上");
+
+  // 整条已过去：不创建任何节点
+  ctx.currentTime = 2.0;
+  const gone = engine.schedulePrompt({ id: "pGone", zones: ["hall"], type: "short", duration: 1.2 }, 0, 2.0);
+  assert.equal(gone, null);
+  assert.equal(engine.promptNodes.has("pGone"), false);
+});
+
+test("applyDucking 忽略已过去的区间：停顿恢复后不留下过去的压低/恢复序列", (ctx, engine) => {
+  engine.applyDucking(
+    "hall",
+    [
+      { startAt: 1.0, endAt: 2.0 }, // 已过去
+      { startAt: 3.0, endAt: 4.0 }, // 仍在未来
+    ],
+    2.5
+  );
+  const evs = engine.programBuses.hall.gain.events;
+  // 过去区间的压低不应出现在 2.5s 之后
+  assert.equal(evs.filter((e) => e.v === 0.06 && e.t < 2.5).length, 0);
+  assert.ok(evs.some((e) => e.v === 0.06 && e.t >= 3.0));
+  // 全部区间都过去时直接在当前时刻恢复原音量
+  engine.applyDucking("corridor", [{ startAt: 1.0, endAt: 2.0 }], 5.0);
+  const last = engine.programBuses.corridor.gain.events.pop();
+  assert.equal(last.v, 1);
+  assert.ok(last.t >= 5.0);
+});
+
 console.log("\naudio-engine.test.js: " + passed + " 个用例全部通过\n");

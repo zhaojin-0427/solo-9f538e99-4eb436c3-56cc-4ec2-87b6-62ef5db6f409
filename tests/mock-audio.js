@@ -60,6 +60,25 @@ class MockGain extends MockNode {
 }
 class MockMerger extends MockNode {}
 class MockDestination extends MockNode {}
+class MockBufferSource extends MockNode {
+  constructor(ctx) {
+    super(ctx);
+    this.buffer = null;
+    this.loop = false;
+    this.playbackRate = new MockParam(1);
+  }
+}
+class MockAudioBuffer {
+  constructor(channels, length, sampleRate) {
+    this.numberOfChannels = channels;
+    this.length = length;
+    this.sampleRate = sampleRate;
+    this._data = new Float32Array(length);
+  }
+  getChannelData() {
+    return this._data;
+  }
+}
 
 class MockAudioContext {
   constructor() {
@@ -80,12 +99,32 @@ class MockAudioContext {
   }
 }
 
+/**
+ * 可渲染 AudioBuffer 的上下文：用于验证"整段旋律交给音频线程循环"的路径。
+ * sampleRate 刻意取小值，避免测试里生成大数组。
+ */
+class MockBufferAudioContext extends MockAudioContext {
+  constructor(sampleRate = 8000) {
+    super();
+    this.sampleRate = sampleRate;
+  }
+  createBuffer(channels, length, sampleRate) {
+    return new MockAudioBuffer(channels, length, sampleRate);
+  }
+  createBufferSource() {
+    return new MockBufferSource(this);
+  }
+}
+
 module.exports = {
   MockAudioContext,
+  MockBufferAudioContext,
   MockParam,
   MockNode,
   MockOscillator,
   MockGain,
   MockMerger,
   MockDestination,
+  MockBufferSource,
+  MockAudioBuffer,
 };
